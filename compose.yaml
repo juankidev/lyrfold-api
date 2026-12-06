@@ -1,0 +1,62 @@
+# Local development stack: `docker compose up -d --build`
+# Only the database and Redis need Docker: `docker compose up -d db redis` (then run the API and
+# the worker with uv, see the README). With the whole stack, rebuild after changing code.
+# Host ports: 5433 and 6380 because 5432 and 6379 are often taken by other services.
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: lyrfold
+      POSTGRES_PASSWORD: lyrfold
+      POSTGRES_DB: lyrfold
+    ports:
+      - "5433:5432"
+    volumes:
+      - db-data:/var/lib/postgresql
+      - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/init-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lyrfold -d lyrfold"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8
+    ports:
+      - "6380:6379"   # host port 6380: 6379 is often taken by another Redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    command: sh -c "alembic upgrade head && uvicorn src.main:app --host 0.0.0.0 --port 8000"
+    env_file: .env          # keys (Gemini, S3...) stay out of the image
+    environment: &container-env
+      # Inside the compose network the services are reached by name, not localhost:5433.
+      DATABASE_URL: postgresql+asyncpg://lyrfold:lyrfold@db:5432/lyrfold
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    volumes:
+      - storage-data:/app/var   # photos when STORAGE_BACKEND=local
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  worker:
+    build: .
+    command: celery -A src.celery_app worker -P solo -l INFO
+    env_file: .env
+    environment: *container-env
+    volumes:
+      - storage-data:/app/var
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+volumes:
+  db-data:
+  storage-data:
